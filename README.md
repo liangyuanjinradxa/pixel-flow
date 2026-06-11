@@ -6,7 +6,7 @@
 
 ```bash
 # 1. 进入项目
-cd /vol1/projects/pixel-flow
+cd /vol1/1000/projects/pixel-flow
 
 # 2. 跑自测（验证环境）
 python3 run_test.py
