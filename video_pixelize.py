@@ -20,35 +20,22 @@ import sys, os, argparse, json, time, subprocess
 import numpy as np
 from PIL import Image
 
-sys.path.insert(0, '/vol1/projects/pixel-flow')
-
-PROJ = '/vol1/projects/pixel-flow'
+from pathlib import Path as _Path
+PROJ = str(_Path(__file__).resolve().parent)
+sys.path.insert(0, PROJ)
 UPSCALE = 12  # scale factor for grid PNGs
 GRID_COLOR = (60, 60, 60)
 
 
-def upscale_with_grid(pixels: np.ndarray, scale: int = UPSCALE) -> Image.Image:
-    """NEAREST upscale + grid overlay."""
-    h, w = pixels.shape[:2]
-    big_h, big_w = h * scale, w * scale
-    big = np.repeat(np.repeat(pixels, scale, axis=0), scale, axis=1)
-
-    grid_mask = np.zeros((big_h, big_w), dtype=bool)
-    grid_mask[::scale, :] = True
-    grid_mask[:, ::scale] = True
-
-    gc = np.array(GRID_COLOR, dtype=np.uint8)
-    big[grid_mask] = (
-        (big[grid_mask].astype(np.uint16) + gc.astype(np.uint16)) // 2
-    ).astype(np.uint8)
-
-    return Image.fromarray(big)
+from pixelizer import upscale_with_grid as _upscale_with_grid
+def upscale_with_grid(pixels, scale=UPSCALE):
+    return _upscale_with_grid(pixels, scale, GRID_COLOR)
 
 
 def process_video(video_path, matrix_size=(32, 32), fps=15, palette_size=16,
-                  limit=None, output_dir=None, bw=False):
+                  limit=None, output_dir=None, bw=False, zephyr_header=None):
     """Extract frames via ffmpeg pipe, pixelize, save."""
-    from pixelizer import pixelize
+    from pixelizer import find_ffmpeg, pixelize
 
     rows, cols = matrix_size
 
@@ -64,7 +51,7 @@ def process_video(video_path, matrix_size=(32, 32), fps=15, palette_size=16,
     # ffmpeg: decode → scale → raw RGB pipe
     vf = f'fps={fps},scale={cols}:{rows}:flags=lanczos,format=rgb24'
     cmd = [
-        'ffmpeg', '-nostdin', '-i', video_path,
+        find_ffmpeg(), '-nostdin', '-i', video_path,
         '-vf', vf,
         '-f', 'rawvideo', '-pix_fmt', 'rgb24',
         '-v', 'error', '-nostats',
@@ -80,6 +67,7 @@ def process_video(video_path, matrix_size=(32, 32), fps=15, palette_size=16,
         print(f'  Mode: black/white (k=2)')
 
     frames_hex = []
+    frames_rgb = []
     frame_idx = 0
     t_start = time.time()
 
@@ -103,6 +91,8 @@ def process_video(video_path, matrix_size=(32, 32), fps=15, palette_size=16,
 
         # Collect hex matrix
         frames_hex.append(r.to_hex_matrix())
+        if zephyr_header:
+            frames_rgb.append(r.pixels.copy())
 
         frame_idx += 1
         if limit and frame_idx >= limit:
@@ -130,6 +120,17 @@ def process_video(video_path, matrix_size=(32, 32), fps=15, palette_size=16,
     print(f'  Native:   {native_dir}/ ({frame_idx} files)')
     print(f'  JSON:     {json_path} ({json_size/1024:.1f} KB)')
 
+    if zephyr_header:
+        from pixelizer.firmware import FirmwareFrames, write_zephyr_header
+
+        frame_ms = max(1, round(1000 / fps))
+        firmware_frames = FirmwareFrames(
+            np.stack(frames_rgb).astype(np.uint8),
+            frame_ms=frame_ms,
+        )
+        write_zephyr_header(firmware_frames, zephyr_header)
+        print(f'  Zephyr:   {zephyr_header} ({len(frames_rgb)} frames, {frame_ms} ms/frame)')
+
     return output_dir
 
 
@@ -142,6 +143,7 @@ def main():
     parser.add_argument('--limit', type=int, help='Max frames to process')
     parser.add_argument('--bw', action='store_true', help='Black/white mode (k=2 palette)')
     parser.add_argument('--output', help='Output directory')
+    parser.add_argument('--zephyr-header', help='Also export frames as Zephyr generated_frames.h')
     args = parser.parse_args()
 
     if not os.path.exists(args.video):
@@ -157,6 +159,7 @@ def main():
         limit=args.limit,
         output_dir=args.output,
         bw=args.bw,
+        zephyr_header=args.zephyr_header,
     )
 
 

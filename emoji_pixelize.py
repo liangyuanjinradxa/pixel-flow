@@ -19,9 +19,10 @@ import urllib.request
 import numpy as np
 from PIL import Image
 
-sys.path.insert(0, '/vol1/projects/pixel-flow')
+from pathlib import Path as _Path
+PROJ = str(_Path(__file__).resolve().parent)
+sys.path.insert(0, PROJ)
 
-PROJ = '/vol1/projects/pixel-flow'
 CACHE_DIR = os.path.join(PROJ, 'examples', 'emoji_cache')
 OUT_DIR = os.path.join(PROJ, 'examples', 'emoji_output')
 TWEMOJI_BASE = 'https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/72x72'
@@ -110,22 +111,9 @@ def download_emoji(emoji: str) -> str:
         return None
 
 
-def upscale_with_grid(pixels: np.ndarray, scale: int = UPSCALE) -> Image.Image:
-    """NEAREST upscale + grid overlay. Same logic as PixelResult.to_pil_grid."""
-    h, w = pixels.shape[:2]
-    big_h, big_w = h * scale, w * scale
-    big = np.repeat(np.repeat(pixels, scale, axis=0), scale, axis=1)
-
-    grid_mask = np.zeros((big_h, big_w), dtype=bool)
-    grid_mask[::scale, :] = True
-    grid_mask[:, ::scale] = True
-
-    gc = np.array(GRID_COLOR, dtype=np.uint8)
-    big[grid_mask] = (
-        (big[grid_mask].astype(np.uint16) + gc.astype(np.uint16)) // 2
-    ).astype(np.uint8)
-
-    return Image.fromarray(big)
+from pixelizer import upscale_with_grid as _upscale_with_grid
+def upscale_with_grid(pixels, scale=UPSCALE):
+    return _upscale_with_grid(pixels, scale, GRID_COLOR)
 
 
 def find_content_bounds(img_np: np.ndarray, bg_color=(255, 255, 255), threshold=30) -> tuple:

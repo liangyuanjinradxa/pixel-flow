@@ -22,6 +22,25 @@ MAX_SAMPLE_PIXELS = 10_000  # subsample for K-Means speed
 
 
 @njit(cache=True)
+def _min_distances(pixels: np.ndarray, centroids: np.ndarray, c: int) -> np.ndarray:
+    """Compute minimum squared distance from each pixel to the first c centroids."""
+    n = pixels.shape[0]
+    dists = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        best = 1e18
+        pi0, pi1, pi2 = float(pixels[i, 0]), float(pixels[i, 1]), float(pixels[i, 2])
+        for j in range(c):
+            dr = pi0 - centroids[j, 0]
+            dg = pi1 - centroids[j, 1]
+            db = pi2 - centroids[j, 2]
+            d = dr * dr + dg * dg + db * db
+            if d < best:
+                best = d
+        dists[i] = best
+    return dists
+
+
+@njit(cache=True)
 def _assign_labels(pixels: np.ndarray, centroids: np.ndarray) -> np.ndarray:
     """Assign each pixel to nearest centroid (single-thread, ARM64-safe)."""
     n = pixels.shape[0]
@@ -101,19 +120,7 @@ def kmeans_palette(
     centroids[0] = pixels[idx].astype(np.float64)
 
     for c in range(1, k):
-        dists = np.empty(n, dtype=np.float64)
-        for i in range(n):
-            best = 1e18
-            pi0, pi1, pi2 = float(pixels[i, 0]), float(pixels[i, 1]), float(pixels[i, 2])
-            for j in range(c):
-                dr = pi0 - centroids[j, 0]
-                dg = pi1 - centroids[j, 1]
-                db = pi2 - centroids[j, 2]
-                d = dr * dr + dg * dg + db * db
-                if d < best:
-                    best = d
-            dists[i] = best
-
+        dists = _min_distances(pixels, centroids, c)
         total = dists.sum()
         if total == 0.0:
             # All points coincide with existing centroids — pick random
@@ -203,7 +210,7 @@ class Pixelizer:
     Convert images to pixel art with configurable palette and matrix size.
 
     Example:
-        px = Pixelizer(palette_size=16, matrix=(32, 32))
+        px = Pixelizer(palette_size=16, matrix=(22, 101))
         result = px.process("photo.jpg")
         # result.pixels     → (H, W, 3) uint8 RGB matrix
         # result.palette    → (K, 3) uint8 sorted palette
@@ -213,7 +220,7 @@ class Pixelizer:
     def __init__(
         self,
         palette_size: int = 16,
-        matrix: Tuple[int, int] = (32, 32),
+        matrix: Tuple[int, int] = (22, 101),
         max_iters: int = 20,
         seed: int = 42,
     ):
@@ -318,35 +325,46 @@ class PixelResult:
         Returns:
             PIL Image at (matrix_w * scale, matrix_h * scale)
         """
-        h, w = self.pixels.shape[:2]
-        big_h, big_w = h * scale, w * scale
-
-        # NEAREST upscale via numpy repeat (fast, no PIL overhead)
-        big = np.repeat(np.repeat(self.pixels, scale, axis=0), scale, axis=1)
-
-        # Build grid mask: every `scale`th row and column gets grid overlay
-        grid_mask = np.zeros((big_h, big_w), dtype=bool)
-        grid_mask[::scale, :] = True   # horizontal lines
-        grid_mask[:, ::scale] = True   # vertical lines
-
-        # 50% blend: (pixel + grid_color) / 2
-        gc = np.array(grid_color, dtype=np.uint8)
-        big[grid_mask] = (
-            (big[grid_mask].astype(np.uint16) + gc.astype(np.uint16)) // 2
-        ).astype(np.uint8)
-
-        return Image.fromarray(big)
+        return upscale_with_grid(self.pixels, scale, grid_color)
 
     def to_hex_matrix(self) -> list:
         """Return matrix of hex colour strings like ['#FF0000', ...]."""
-        out = []
-        for y in range(self.pixels.shape[0]):
-            row = []
-            for x in range(self.pixels.shape[1]):
-                r, g, b = self.pixels[y, x]
-                row.append(f"#{r:02X}{g:02X}{b:02X}")
-            out.append(row)
-        return out
+        p = self.pixels
+        h, w = p.shape[:2]
+        flat = p.reshape(-1, 3)
+        hex_strs = [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in flat]
+        return [hex_strs[i * w:(i + 1) * w] for i in range(h)]
+
+    def to_ws2812(self, config=None, serpentine: bool = True, brightness: float = 1.0, **kwargs):
+        """Convert to WS2812B LED matrix output.
+
+        Args:
+            config: WS2812Config object, or path to JSON config file.
+                    If None, auto-generates a serpentine config from this result's shape.
+            serpentine: used only when config is None (auto-generate mode)
+            brightness: global brightness 0.0-1.0 (used when config is None)
+            **kwargs: passed to generate_serpentine_config (start_corner, etc.)
+
+        Returns:
+            WS2812Output object
+
+        Example:
+            # With config file:
+            result = pixelize(img, matrix=(22, 101))
+            ws = result.to_ws2812("my_matrix.json")
+
+            # Auto-generate (single serpentine panel):
+            ws = result.to_ws2812(brightness=0.5)
+        """
+        from pixelizer.ws2812 import WS2812Output, WS2812Config, load_config, generate_serpentine_config
+
+        if config is None:
+            w, h = self.shape[1], self.shape[0]
+            config = generate_serpentine_config(w, h, brightness=brightness, **kwargs)
+        elif isinstance(config, str):
+            config = load_config(config)
+
+        return WS2812Output(self, config)
 
     def __repr__(self):
         return f"PixelResult(shape={self.shape}, palette_size={self.palette_size})"
@@ -355,6 +373,37 @@ class PixelResult:
 # ──────────────────────────────────────────────
 #  Convenience functions
 # ──────────────────────────────────────────────
+
+def upscale_with_grid(
+    pixels: np.ndarray,
+    scale: int = 16,
+    grid_color: Tuple[int, int, int] = (60, 60, 60),
+) -> Image.Image:
+    """NEAREST upscale pixel array with grid overlay.
+
+    Args:
+        pixels: (H, W, 3) uint8 RGB array
+        scale: integer multiplier per pixel
+        grid_color: RGB tuple for grid lines
+
+    Returns:
+        PIL Image at (H * scale, W * scale)
+    """
+    h, w = pixels.shape[:2]
+    big_h, big_w = h * scale, w * scale
+    big = np.repeat(np.repeat(pixels, scale, axis=0), scale, axis=1)
+
+    grid_mask = np.zeros((big_h, big_w), dtype=bool)
+    grid_mask[::scale, :] = True
+    grid_mask[:, ::scale] = True
+
+    gc = np.array(grid_color, dtype=np.uint8)
+    big[grid_mask] = (
+        (big[grid_mask].astype(np.uint16) + gc.astype(np.uint16)) // 2
+    ).astype(np.uint8)
+
+    return Image.fromarray(big)
+
 
 def load_image(path: str) -> np.ndarray:
     """Load image file as (H, W, 3) uint8 RGB array."""
@@ -365,7 +414,7 @@ def load_image(path: str) -> np.ndarray:
 def pixelize(
     image: np.ndarray,
     palette_size: int = 16,
-    matrix: Tuple[int, int] = (32, 32),
+    matrix: Tuple[int, int] = (22, 101),
     **kwargs,
 ) -> PixelResult:
     """One-shot convenience: pixelize an image array."""

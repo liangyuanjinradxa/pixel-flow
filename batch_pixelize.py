@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Pixelize all example images at multiple matrix sizes, with grid overlays."""
 import sys, os, time
-sys.path.insert(0, '/vol1/projects/pixel-flow')
+from pathlib import Path
+
+PROJ = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJ))
 
 from pixelizer import load_image, pixelize
 
-EXAMPLES = '/vol1/projects/pixel-flow/examples'
-OUT = '/vol1/projects/pixel-flow/examples/output'
+EXAMPLES = str(PROJ / 'examples')
+OUT = str(PROJ / 'examples' / 'output')
 GRID_OUT = os.path.join(OUT, 'grid')
 UPSCALED_OUT = os.path.join(OUT, 'upscaled')
 MATRIX_SIZES = [(32, 32), (16, 16), (8, 8), (8, 16)]

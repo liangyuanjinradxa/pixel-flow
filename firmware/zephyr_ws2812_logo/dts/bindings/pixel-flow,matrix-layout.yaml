@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: Pixel Flow WS2812 matrix layout and animation parameters
+
+compatible: "pixel-flow,matrix-layout"
+
+properties:
+  width:
+    type: int
+    required: true
+    description: Matrix width in logical pixels.
+
+  height:
+    type: int
+    required: true
+    description: Matrix height in logical pixels.
+
+  brightness-percent:
+    type: int
+    required: true
+    description: Brightness percentage applied to the logo color.
+
+  start-corner:
+    type: int
+    required: true
+    enum:
+      - 0
+      - 1
+      - 2
+      - 3
+    description: >
+      Physical LED index 0 corner. 0=top-left, 1=top-right,
+      2=bottom-left, 3=bottom-right.
+
+  tile-width:
+    type: int
+    required: true
+    description: Width in pixels of each chained physical tile or panel.
+
+  tile-height:
+    type: int
+    required: true
+    description: Height in pixels of each chained physical tile or panel.
+
+  tile-columns:
+    type: int
+    required: true
+    description: Number of physical tile columns in the logical matrix.
+
+  tile-rows:
+    type: int
+    required: true
+    description: Number of physical tile rows in the logical matrix.
+
+  tile-serpentine:
+    type: boolean
+    description: Reverse every odd row inside each physical tile.
+
+  tile-chain-serpentine:
+    type: boolean
+    description: Reverse tile order on every odd physical tile row.
+
+  startup-test-ms:
+    type: int
+    required: true
+    description: Duration of each startup reachability test frame in milliseconds.
+
+  spin-ms:
+    type: int
+    required: true
+    description: Duration of the accelerating spin phase in milliseconds.
+
+  hold-ms:
+    type: int
+    required: true
+    description: Upright-logo hold time before and after each spin.
+
+  target-frame-ms:
+    type: int
+    required: true
+    description: Requested frame period in milliseconds.
+
+  total-rotations:
+    type: int
+    required: true
+    description: Number of full rotations reached by the end of the spin.

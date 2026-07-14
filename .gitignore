@@ -14,7 +14,15 @@ Thumbs.db
 
 # Generated output (keep output/ hex matrices as reference)
 output/*.png
+output/*.gif
+output/*.log
+output/agent-events/
 examples/badapple.mp4
 examples/badapple_output_24fps/
 examples/emoji_cache/
 examples/emoji_output/
+gui_media/
+
+# Firmware build output
+firmware/micropython_ws2812/.cache/
+firmware/zephyr_ws2812_logo/build/

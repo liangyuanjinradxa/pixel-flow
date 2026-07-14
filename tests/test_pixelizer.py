@@ -54,6 +54,7 @@ def test_palette_unique():
     (1, 64),
     (64, 1),
     (13, 7),
+    (22, 101),
     (100, 30),
 ])
 def test_matrix_shape(matrix):

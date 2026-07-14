@@ -125,32 +125,27 @@ def _palette_cycle(result: PixelResult, phase: int) -> PixelResult:
 
 def _life_game(result: PixelResult) -> PixelResult:
     """Conway's Game of Life — one generation on the pixel matrix.
-    Pixels above brightness threshold are 'alive'."""
+    Pixels above brightness threshold are 'alive'. Uses vectorized numpy ops."""
     brightness = result.pixels.astype(np.float64).mean(axis=-1)
-    alive = brightness > brightness.mean()
+    alive = (brightness > brightness.mean()).astype(np.uint8)
 
-    h, w = alive.shape
-    new_alive = np.zeros_like(alive)
+    # Count neighbors via periodic padding + sum of 8 shifted slices
+    padded = np.pad(alive, 1, mode='wrap')
+    neighbors = (
+        padded[:-2, :-2] + padded[:-2, 1:-1] + padded[:-2, 2:] +
+        padded[1:-1, :-2] +                    padded[1:-1, 2:] +
+        padded[2:, :-2]  + padded[2:, 1:-1]  + padded[2:, 2:]
+    )
 
-    for y in range(h):
-        for x in range(w):
-            n = 0
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    if dy == 0 and dx == 0:
-                        continue
-                    ny, nx = (y + dy) % h, (x + dx) % w
-                    if alive[ny, nx]:
-                        n += 1
-            if alive[y, x]:
-                new_alive[y, x] = n in (2, 3)
-            else:
-                new_alive[y, x] = n == 3
+    alive_bool = alive.astype(bool)
+    new_alive = (
+        (neighbors == 3) | ((neighbors == 2) & alive_bool)
+    ).astype(np.uint8)
 
     # Map alive/dead to palette extremes
     dead_color = result.palette[result.indices.min(axis=(0, 1))]
     new_pixels = np.where(
-        new_alive[:, :, None],
+        new_alive[:, :, None].astype(bool),
         result.palette[result.indices],
         dead_color,
     ).astype(np.uint8)
@@ -173,13 +168,13 @@ class Animator:
 
     Example:
         provider = OpenAIProvider(model="gpt-4o", api_key="sk-...")
-        anim = Animator(provider=provider, matrix=(32, 32))
+        anim = Animator(provider=provider, matrix=(22, 101))
         for frame in anim.animate_ai(initial_result, num_frames=10):
             frame.to_pil().save(f"frame_{i}.png")
     """
 
     provider: Optional[AIProvider] = None
-    matrix: tuple = (32, 32)
+    matrix: tuple = (22, 101)
     palette_size: int = 16
 
     def animate_rule(
@@ -197,22 +192,16 @@ class Animator:
             engine: 'cycle' (palette cycling) or 'life' (Game of Life)
             num_frames: total frames to generate
         """
-        engines = {
-            "cycle": lambda i: _palette_cycle(initial, i),
-            "life": lambda i: _life_game(
-                initial if i == 0 else next(iter(self.animate_rule(initial, "life", 1)))
-            ),
-        }
-        if engine not in engines:
+        if engine not in ("cycle", "life"):
             raise ValueError(f"Unknown engine '{engine}'. Choose: cycle, life")
 
         current = initial
         for i in range(num_frames):
-            if engine == "life":
+            if engine == "cycle":
+                yield _palette_cycle(initial, i)
+            else:
                 current = _life_game(current)
                 yield current
-            else:
-                yield engines[engine](i)
 
     def animate_ai(
         self,

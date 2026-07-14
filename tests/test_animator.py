@@ -144,7 +144,7 @@ def test_parse_hex_response_truncated_cols():
 
 def test_animator_defaults():
     a = Animator()
-    assert a.matrix == (32, 32)
+    assert a.matrix == (22, 101)
     assert a.palette_size == 16
 
 def test_animator_with_provider():

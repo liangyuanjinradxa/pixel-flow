@@ -19,7 +19,7 @@ free for commercial and non-commercial use, no attribution required.
 from pixelizer import load_image, pixelize
 
 img = load_image("examples/landscape.jpg")
-result = pixelize(img, palette_size=16, matrix=(32, 32))
+result = pixelize(img, palette_size=16, matrix=(22, 101))
 result.to_pil().save("pixel_landscape.png")
 ```
 
