@@ -10,7 +10,7 @@ Speed optimisations for Rock 5B+ (ARM64):
 """
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance
 from numba import njit
 from typing import Tuple
 
@@ -201,6 +201,27 @@ def _dither_floyd_steinberg(
                     image[y + 1, x + 1] += err * (1.0 / 16.0)
 
 
+@njit(cache=True)
+def _quantize_nearest(
+    image: np.ndarray,
+    palette: np.ndarray,
+    pidx: np.ndarray,
+    out: np.ndarray,
+    h: int,
+    w: int,
+) -> None:
+    """Nearest-palette quantisation without error diffusion.
+
+    Produces clean flat colour blocks — better for small LED matrices where
+    dithering noise blends into washed-out brightness.
+    """
+    for y in range(h):
+        for x in range(w):
+            best = _closest_palette(image[y, x], palette)
+            out[y, x] = palette[best].astype(np.float64)
+            pidx[y, x] = best
+
+
 # ──────────────────────────────────────────────
 #  Pixelizer class
 # ──────────────────────────────────────────────
@@ -223,6 +244,8 @@ class Pixelizer:
         matrix: Tuple[int, int] = (22, 101),
         max_iters: int = 20,
         seed: int = 42,
+        dither: bool = True,
+        saturate: float = 1.0,
     ):
         """
         Args:
@@ -230,11 +253,19 @@ class Pixelizer:
             matrix: target output dimensions (rows, cols) — can be non-square
             max_iters: K-Means iteration cap
             seed: RNG seed for reproducible palettes
+            dither: apply Floyd-Steinberg error diffusion (default True).
+                    Disable for small LED matrices — dither noise blends into
+                    washed-out brightness and indistinct colour blocks.
+            saturate: colour saturation multiplier applied before palette
+                    extraction and quantisation (default 1.0). Values > 1.0
+                    make colour blocks pop on washed-out or low-contrast video.
         """
         self.palette_size = palette_size
         self.matrix = matrix
         self.max_iters = max_iters
         self.seed = seed
+        self.dither = dither
+        self.saturate = saturate
 
     def process(self, image: np.ndarray) -> "PixelResult":
         """
@@ -248,6 +279,11 @@ class Pixelizer:
         """
         if image.dtype != np.float64:
             image = image.astype(np.float64)
+
+        if self.saturate != 1.0:
+            pil_full = Image.fromarray(image.astype(np.uint8))
+            pil_full = ImageEnhance.Color(pil_full).enhance(self.saturate)
+            image = np.array(pil_full).astype(np.float64)
 
         h, w = image.shape[:2]
         target_h, target_w = self.matrix
@@ -265,11 +301,14 @@ class Pixelizer:
         if small.ndim == 2:  # grayscale → RGB
             small = np.stack([small, small, small], axis=-1)
 
-        # --- step 3: Floyd-Steinberg dithering ---
-        work = small.copy()
+        # --- step 3: quantise (Floyd-Steinberg dithering or plain nearest) ---
         out = np.empty_like(small)
         pidx = np.empty((target_h, target_w), dtype=np.int32)
-        _dither_floyd_steinberg(work, palette.astype(np.float64), pidx, out, target_h, target_w)
+        if self.dither:
+            work = small.copy()
+            _dither_floyd_steinberg(work, palette.astype(np.float64), pidx, out, target_h, target_w)
+        else:
+            _quantize_nearest(small, palette.astype(np.float64), pidx, out, target_h, target_w)
 
         return PixelResult(
             pixels=out.astype(np.uint8),
@@ -417,6 +456,10 @@ def pixelize(
     matrix: Tuple[int, int] = (22, 101),
     **kwargs,
 ) -> PixelResult:
-    """One-shot convenience: pixelize an image array."""
+    """One-shot convenience: pixelize an image array.
+
+    Pass `dither=False` for clean flat colour blocks (recommended on small
+    LED matrices where Floyd-Steinberg noise reads as washed-out white).
+    """
     px = Pixelizer(palette_size=palette_size, matrix=matrix, **kwargs)
     return px.process(image)

@@ -1,5 +1,4 @@
 #include <freq.h>
-#include <zephyr/dt-bindings/dma/rpi-pico-dma-rp2350.h>
 #include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/led/led.h>
 #include <zephyr/dt-bindings/pinctrl/rpi-pico-rp2350a-pinctrl.h>
@@ -15,12 +14,12 @@
 
 	pixel_flow_matrix: pixel-flow-matrix {
 		compatible = "pixel-flow,matrix-layout";
-		width = <101>;
-		height = <22>;
+		width = <32>;
+		height = <32>;
 		brightness-percent = <3>;
-		start-corner = <0>;
-		tile-width = <101>;
-		tile-height = <22>;
+		start-corner = <1>;
+		tile-width = <32>;
+		tile-height = <32>;
 		tile-columns = <1>;
 		tile-rows = <1>;
 		tile-serpentine;
@@ -38,10 +37,6 @@
 			pinmux = <PIO0_P28>;
 		};
 	};
-};
-
-&dma {
-	status = "okay";
 };
 
 &adc {
@@ -69,15 +64,14 @@
 
 		ws2812: ws2812 {
 			status = "okay";
-			chain-length = <2222>;
+			chain-length = <1024>;
 			color-mapping = <LED_COLOR_ID_GREEN
 					 LED_COLOR_ID_RED
 					 LED_COLOR_ID_BLUE>;
 			gpios = <&gpio0 28 GPIO_ACTIVE_HIGH>;
 			frequency = <DT_FREQ_K(800)>;
 			reset-delay = <280>;
-			dmas = <&dma 0 RPI_PICO_DMA_SLOT_PIO0_TX0 0>;
-			dma-names = "tx";
+
 		};
 	};
 };

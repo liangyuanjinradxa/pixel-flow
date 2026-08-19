@@ -12,7 +12,12 @@ import tty
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from pixelizer.core import pixelize
 from pixelizer.firmware import (
+    FirmwareFrames,
     frame_ms_for_fps,
     image_to_firmware_frames,
     iter_video_pixel_results,
@@ -89,6 +94,7 @@ class RawSerial:
         self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
         self._old_attrs = termios.tcgetattr(self.fd)
         tty.setraw(self.fd)
+        termios.tcflush(self.fd, termios.TCIOFLUSH)
         time.sleep(0.2)
 
     def close(self) -> None:
@@ -439,6 +445,8 @@ def encode_video_cache(
     palette_size: int,
     limit: int | None,
     seed: int,
+    dither: bool = True,
+    saturate: float = 1.0,
     progress_every: int = 240,
 ) -> tuple[StreamCacheInfo, int]:
     if not 1 <= palette_size <= 256:
@@ -454,6 +462,8 @@ def encode_video_cache(
             palette_size=palette_size,
             limit=limit,
             seed=seed,
+            dither=dither,
+            saturate=saturate,
         ):
             yield _indexed_rle_payload(result)
 
@@ -510,6 +520,8 @@ def send_indexed_rle_video(
     palette_size: int,
     limit: int | None,
     seed: int,
+    dither: bool = True,
+    saturate: float = 1.0,
     brightness: int,
     loop: bool = False,
     realtime: bool = True,
@@ -538,6 +550,8 @@ def send_indexed_rle_video(
                 palette_size=palette_size,
                 limit=limit,
                 seed=seed,
+                dither=dither,
+                saturate=saturate,
             ):
                 payload = _indexed_rle_payload(result)
                 packet = _packet(CMD_INDEXED_RLE_FRAME, brightness, frame_ms, payload)
@@ -619,8 +633,19 @@ def send_indexed_rle_cache(
     return info
 
 
+def _pad_resync(serial: RawSerial) -> None:
+    # 半包残留（Ctrl+C 打断 os.write）会让固件停在"等残缺帧剩余字节"：
+    # 短命令包会被当成残缺 payload 吃掉，无法恢复。先发一坨 0x00（大于
+    # 最大帧 payload 3072 字节），强制固件补满残缺帧、因校验失败自动重同步，
+    # 之后再发命令即可稳定命中，无需等待固件超时。
+    serial.write_all(b"\x00" * 4096)
+
+
 def send_clear(port: str) -> None:
     with RawSerial(port) as serial:
+        _pad_resync(serial)
+        serial.write_all(_packet(CMD_CLEAR, 0, 0))
+        time.sleep(0.05)
         serial.write_all(_packet(CMD_CLEAR, 0, 0))
 
 
@@ -650,25 +675,227 @@ def send_agent_status(
 
 def send_bootloader(port: str) -> None:
     with RawSerial(port) as serial:
+        _pad_resync(serial)
         serial.write_all(_packet(CMD_BOOTSEL, 0, 0))
 
 
 def _common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--port", default="auto", help="USB CDC port, or auto")
     parser.add_argument("--brightness", type=int, default=3, help="0-100 percent")
-    parser.add_argument("--size", type=_matrix, default=(22, 101), help="ROWSxCOLS")
+    parser.add_argument("--size", type=_matrix, default=(32, 32), help="ROWSxCOLS")
     parser.add_argument("--palette", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--no-dither",
+        action="store_true",
+        help="disable Floyd-Steinberg dithering (cleaner colour blocks on small matrices)",
+    )
+    parser.add_argument(
+        "--saturate",
+        type=float,
+        default=1.0,
+        help="colour saturation multiplier, e.g. 1.5 for vivid blocks (default: 1.0)",
+    )
 
 
 def _pixelize_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--size", type=_matrix, default=(22, 101), help="ROWSxCOLS")
+    parser.add_argument("--size", type=_matrix, default=(32, 32), help="ROWSxCOLS")
     parser.add_argument("--palette", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--no-dither",
+        action="store_true",
+        help="disable Floyd-Steinberg dithering (cleaner colour blocks on small matrices)",
+    )
+    parser.add_argument(
+        "--saturate",
+        type=float,
+        default=1.0,
+        help="colour saturation multiplier, e.g. 1.5 for vivid blocks (default: 1.0)",
+    )
 
 
 def _resolve_port(args) -> str:
     return _auto_port() if args.port == "auto" else args.port
+
+
+_CJK_RANGES = (
+    ("\u4e00", "\u9fff"),   # CJK Unified Ideographs
+    ("\u3000", "\u303f"),   # CJK Symbols and Punctuation
+    ("\uff00", "\uffef"),   # Fullwidth Forms
+    ("\u3400", "\u4dbf"),   # CJK Extension A
+)
+
+
+def _contains_cjk(text: str) -> bool:
+    """Return True if `text` contains any Chinese/Japanese/Korean character."""
+    return any(
+        start <= ch <= end
+        for ch in text
+        for start, end in _CJK_RANGES
+    )
+
+
+def _load_text_font(text: str, font_size: int):
+    """Load a font able to render `text`.
+
+    CJK text uses Noto Sans CJK (Simplified Chinese); otherwise DejaVu.
+    Falls back to Liberation, then PIL's built-in bitmap font.
+    """
+    def _try(paths, *, index: int = 0):
+        for p in paths:
+            try:
+                return ImageFont.truetype(p, size=font_size, index=index)
+            except (OSError, IOError):
+                continue
+        return None
+
+    if _contains_cjk(text):
+        # Noto CJK .ttc: 0=JP 1=KR 2=SC 3=TC 4=HK (prefer Simplified Chinese)
+        font = _try(
+            [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+                "/usr/share/fonts/truetype/arphic/uming.ttc",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            ],
+            index=2,
+        )
+        if font is not None:
+            return font
+
+    font = _try(
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ]
+    )
+    if font is not None:
+        return font
+    return ImageFont.load_default()
+
+
+def render_text_image(
+    text: str,
+    matrix: tuple[int, int] = (32, 32),
+    *,
+    font_size: int | None = None,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    fg_color: tuple[int, int, int] = (255, 255, 255),
+    bg_color: tuple[int, int, int] = (0, 0, 0),
+) -> np.ndarray:
+    rows, cols = matrix
+    img = Image.new("RGB", (cols, rows), bg_color)
+    draw = ImageDraw.Draw(img)
+
+    if font_size is None:
+        font_size = max(6, min(rows, cols) // 2)
+
+    font = _load_text_font(text, font_size)
+
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    x = (cols - tw) // 2 + offset_x
+    y = (rows - th) // 2 + offset_y
+    draw.text((x, y), text, fill=fg_color, font=font)
+
+    return np.flipud(np.array(img))
+
+
+def render_text_scroll(
+    text: str,
+    matrix: tuple[int, int] = (32, 32),
+    *,
+    font_size: int | None = None,
+    fg_color: tuple[int, int, int] = (255, 255, 255),
+    bg_color: tuple[int, int, int] = (0, 0, 0),
+    step: int = 2,
+) -> list[np.ndarray]:
+    """Render text on a wide canvas and return sliding-frame slices."""
+    rows, cols = matrix
+
+    if font_size is None:
+        font_size = max(6, rows // 2)
+
+    font = _load_text_font(text, font_size)
+
+    # Measure text and create wide canvas
+    temp = Image.new("RGB", (1, 1))
+    tdraw = ImageDraw.Draw(temp)
+    bbox = tdraw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+
+    # Canvas: text_width + display_width so text scrolls fully in and out
+    canvas_w = tw + cols
+    img = Image.new("RGB", (canvas_w, rows), bg_color)
+    draw = ImageDraw.Draw(img)
+    y = (rows - th) // 2
+    draw.text((0, y), text, fill=fg_color, font=font)
+
+    # Slice into frames
+    frames: list[np.ndarray] = []
+    arr = np.flipud(np.array(img))
+    for x in range(0, canvas_w - cols + 1, step):
+        frames.append(arr[:, x:x + cols, :])
+
+    # Always include the final frame
+    last_x = canvas_w - cols
+    if (canvas_w - cols) % step != 0:
+        frames.append(arr[:, last_x:last_x + cols, :])
+
+    return frames
+
+
+def rotate_image_np(
+    path: Path,
+    angle: int,
+    matrix: tuple[int, int] = (32, 32),
+) -> np.ndarray:
+    """Load an image and rotate it by 90/180/270 degrees before pixelizing.
+
+    Positive angles rotate *clockwise* (like a photo app's "rotate right");
+    PIL's native rotate() is counter-clockwise, so we negate the angle.
+    """
+    with Image.open(path) as im:
+        im = im.convert("RGB").rotate(-angle, expand=True, resample=Image.Resampling.BICUBIC)
+        return np.array(im)
+
+
+def render_image_spin(
+    path: Path,
+    matrix: tuple[int, int] = (32, 32),
+    *,
+    steps: int = 36,
+    bg_color: tuple[int, int, int] = (0, 0, 0),
+    direction: str = "ccw",
+) -> list[np.ndarray]:
+    """Return `steps` frames of the image rotating through a full 360 degrees.
+
+    `direction` is "ccw" (counter-clockwise, the default) or "cw" (clockwise).
+    PIL rotates positive angles counter-clockwise, so a negative sign flips it.
+    """
+    rows, cols = matrix
+    size = min(rows, cols)
+    sign = -1.0 if direction == "cw" else 1.0
+
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        im.thumbnail((size, size), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", (size, size), bg_color)
+        canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2))
+
+    frames: list[np.ndarray] = []
+    for i in range(steps):
+        angle = sign * i * 360.0 / steps
+        rot = canvas.rotate(angle, resample=Image.Resampling.BILINEAR, expand=False)
+        out = Image.new("RGB", (cols, rows), bg_color)
+        out.paste(rot, ((cols - size) // 2, (rows - size) // 2))
+        frames.append(np.array(out))
+
+    return frames
 
 
 def main() -> int:
@@ -679,7 +906,69 @@ def main() -> int:
     image.add_argument("input", type=Path)
     image.add_argument("--hold-ms", type=int, default=1000)
     image.add_argument("--loop", action="store_true", help="keep re-sending the image")
+    image.add_argument(
+        "--rotate",
+        type=int,
+        choices=[90, 180, 270],
+        help="rotate the image 90/180/270 degrees before display",
+    )
+    image.add_argument(
+        "--spin",
+        action="store_true",
+        help="play a full 360-degree rotation animation",
+    )
+    image.add_argument(
+        "--spin-direction",
+        type=str,
+        choices=["cw", "ccw"],
+        default="ccw",
+        help="spin direction: 'ccw' (counter-clockwise, default) or 'cw' (clockwise)",
+    )
+    image.add_argument(
+        "--spin-steps",
+        type=int,
+        default=36,
+        help="frames per full rotation (default: 36)",
+    )
+    image.add_argument(
+        "--spin-ms",
+        type=int,
+        default=50,
+        help="milliseconds per spin frame (default: 50)",
+    )
     _common_args(image)
+
+    text_cmd = sub.add_parser("text", help="render text and send to display")
+    text_cmd.add_argument("text", type=str, help="text to display")
+    text_cmd.add_argument("--hold-ms", type=int, default=2000)
+    text_cmd.add_argument("--loop", action="store_true", help="keep re-sending the text")
+    text_cmd.add_argument("--font-size", type=int, help="font pixel size (default: auto)")
+    text_cmd.add_argument("--offset-x", type=int, default=0, help="horizontal offset")
+    text_cmd.add_argument("--offset-y", type=int, default=0, help="vertical offset")
+    text_cmd.add_argument(
+        "--color",
+        type=str,
+        default="255,255,255",
+        help="foreground colour R,G,B (default: 255,255,255)",
+    )
+    text_cmd.add_argument(
+        "--scroll",
+        action="store_true",
+        help="scroll text horizontally across the display",
+    )
+    text_cmd.add_argument(
+        "--scroll-step",
+        type=int,
+        default=2,
+        help="pixels to advance per scroll frame (default: 2)",
+    )
+    text_cmd.add_argument(
+        "--scroll-ms",
+        type=int,
+        default=50,
+        help="milliseconds per scroll frame (default: 50)",
+    )
+    _common_args(text_cmd)
 
     video = sub.add_parser("video", help="pixelize and stream one video")
     video.add_argument("input", type=Path)
@@ -763,6 +1052,8 @@ def main() -> int:
             palette_size=args.palette,
             limit=args.limit,
             seed=args.seed,
+            dither=not args.no_dither,
+            saturate=args.saturate,
             progress_every=args.progress_every,
         )
         avg_payload = payload_bytes / info.frame_count
@@ -815,13 +1106,93 @@ def main() -> int:
         return 0
 
     if args.kind == "image":
-        frames = image_to_firmware_frames(
-            args.input,
-            matrix=args.size,
-            palette_size=args.palette,
-            frame_ms=args.hold_ms,
-            seed=args.seed,
+        if args.spin:
+            slices = render_image_spin(
+                args.input,
+                matrix=args.size,
+                steps=args.spin_steps,
+                direction=args.spin_direction,
+            )
+            pixelized = np.stack([
+                pixelize(
+                    s,
+                    palette_size=args.palette,
+                    matrix=args.size,
+                    seed=args.seed,
+                    dither=not args.no_dither,
+                    saturate=args.saturate,
+                ).pixels
+                for s in slices
+            ], axis=0)
+            frames = FirmwareFrames(pixelized, frame_ms=args.spin_ms)
+        elif args.rotate:
+            img_arr = rotate_image_np(args.input, args.rotate, matrix=args.size)
+            result = pixelize(
+                img_arr,
+                palette_size=args.palette,
+                matrix=args.size,
+                seed=args.seed,
+                dither=not args.no_dither,
+                saturate=args.saturate,
+            )
+            frames = FirmwareFrames(result.pixels[None, :, :, :], frame_ms=args.hold_ms)
+        else:
+            frames = image_to_firmware_frames(
+                args.input,
+                matrix=args.size,
+                palette_size=args.palette,
+                frame_ms=args.hold_ms,
+                seed=args.seed,
+                dither=not args.no_dither,
+                saturate=args.saturate,
+            )
+        send_frames(
+            port,
+            frames,
+            brightness=args.brightness,
+            loop=args.loop,
+            once=not args.loop,
         )
+    elif args.kind == "text":
+        color = tuple(int(v.strip()) for v in args.color.split(","))
+        if args.scroll:
+            slices = render_text_scroll(
+                args.text,
+                matrix=args.size,
+                font_size=args.font_size,
+                fg_color=color,
+                step=args.scroll_step,
+            )
+            pixelized = np.stack([
+                pixelize(
+                    s,
+                    palette_size=args.palette,
+                    matrix=args.size,
+                    seed=args.seed,
+                    dither=not args.no_dither,
+                    saturate=args.saturate,
+                ).pixels
+                for s in slices
+            ], axis=0)
+            frames = FirmwareFrames(pixelized, frame_ms=args.scroll_ms)
+        else:
+            img_arr = render_text_image(
+                args.text,
+                matrix=args.size,
+                font_size=args.font_size,
+                offset_x=args.offset_x,
+                offset_y=args.offset_y,
+                fg_color=color,
+            )
+            result = pixelize(
+                img_arr,
+                palette_size=args.palette,
+                matrix=args.size,
+                seed=args.seed,
+                dither=not args.no_dither,
+                saturate=args.saturate,
+            )
+            frames = FirmwareFrames(result.pixels[None, :, :, :], frame_ms=args.hold_ms)
         send_frames(
             port,
             frames,
@@ -856,6 +1227,8 @@ def main() -> int:
                 palette_size=args.palette,
                 limit=args.limit,
                 seed=args.seed,
+                dither=not args.no_dither,
+                saturate=args.saturate,
                 brightness=args.brightness,
                 loop=args.loop,
                 realtime=(args.realtime or not args.fast_fill),

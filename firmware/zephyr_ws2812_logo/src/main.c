@@ -292,6 +292,9 @@ static struct led_rgb scaled_rgb(uint8_t r, uint8_t g, uint8_t b)
 #endif
 #define USB_RX_THREAD_STACK_SIZE 8192U
 #define USB_RX_THREAD_PRIORITY 5U
+/* 半包超时：主机 Ctrl+C 中断可能留下残缺帧（payload 未收完），
+ * 超过该时间没有新字节即丢弃半包重新搜帧头，避免后续命令被吃掉。 */
+#define USB_RX_PACKET_TIMEOUT_MS 250U
 #define USB_INDEXED_RLE_HEADER_SIZE 4U
 #define USB_INDEXED_RLE_FORMAT_8BIT 1U
 #define USB_AGENT_STATUS_BASE_PAYLOAD_SIZE 4U
@@ -337,6 +340,7 @@ static uint32_t usb_expected_checksum;
 static uint8_t usb_cmd;
 static uint8_t usb_brightness_percent;
 static uint16_t usb_frame_ms;
+static int64_t usb_rx_last_byte_ms;
 static volatile bool usb_stream_active;
 static volatile bool usb_clear_requested;
 static volatile bool usb_agent_loop_active;
@@ -999,6 +1003,8 @@ static void usb_frame_complete(void)
 
 static void usb_feed_byte(uint8_t byte)
 {
+	usb_rx_last_byte_ms = k_uptime_get();
+
 	switch (usb_rx_state) {
 	case USB_RX_MAGIC:
 		if (byte == usb_magic[usb_magic_pos]) {
@@ -1119,6 +1125,15 @@ static void usb_rx_thread(void *unused1, void *unused2, void *unused3)
 
 	while (true) {
 		usb_stream_service();
+
+		if (usb_rx_state == USB_RX_HEADER || usb_rx_state == USB_RX_PAYLOAD) {
+			if ((k_uptime_get() - usb_rx_last_byte_ms) >
+			    USB_RX_PACKET_TIMEOUT_MS) {
+				LOG_WRN("USB frame incomplete, resyncing");
+				usb_parser_reset();
+			}
+		}
+
 		k_sleep(K_MSEC(1));
 	}
 }
@@ -1352,6 +1367,7 @@ int main(void)
 #if USB_STREAM_ENABLED
 	LOG_INF("Pixel Flow USB frame stream enabled, queue depth %u",
 		USB_FRAME_QUEUE_DEPTH);
+	uart_irq_rx_enable(usb_cdc);
 #endif
 
 #if PIXEL_FLOW_MEDIA_FRAME_COUNT > 0
